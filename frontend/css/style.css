@@ -1175,3 +1175,52 @@ html, body {
         padding: 8px 6px;
     }
 }
+
+/* ============================================================
+   LIVE STREAMING INDICATORS
+   ============================================================ */
+.streaming-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    margin-left: 6px;
+    padding: 1px 7px;
+    border-radius: 9999px;
+    font-size: 0.66rem;
+    font-weight: 700;
+    letter-spacing: 0.3px;
+    color: #059669;
+    background: #D1FAE5;
+    border: 1px solid #A7F3D0;
+    animation: streamPulse 1.2s ease-in-out infinite;
+    text-transform: uppercase;
+    vertical-align: middle;
+}
+
+.streaming-placeholder {
+    color: var(--text-secondary);
+    font-style: italic;
+    font-size: 0.9rem;
+}
+
+.agent-text-bubble.streaming,
+.doubt-bubble-bot.streaming {
+    border-color: #C7D2FE;
+    box-shadow: 0 2px 12px rgba(79, 70, 229, 0.12);
+}
+
+.action-card.streaming {
+    box-shadow: 0 4px 16px rgba(79, 70, 229, 0.12);
+}
+
+.doubt-stream-error {
+    margin-top: 8px;
+    font-size: 0.8rem;
+    color: #DC2626;
+    font-weight: 500;
+}
+
+@keyframes streamPulse {
+    0%, 100% { opacity: 1; }
+    50%      { opacity: 0.45; }
+}

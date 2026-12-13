@@ -1,9 +1,10 @@
 import os
 import io
-from typing import Optional
+import json
+from typing import Optional, AsyncIterator, Callable
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
@@ -44,6 +45,34 @@ class DoubtRequest(BaseModel):
     session_id: str
     question: str
 
+def _sse_response(
+    event_stream: AsyncIterator[dict],
+    on_error: Optional[Callable[[Exception], None]] = None,
+) -> StreamingResponse:
+    """Wrap an async event iterator into a FastAPI Server-Sent Events response."""
+    async def generator():
+        try:
+            async for event in event_stream:
+                yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+        except Exception as e:
+            if on_error:
+                try:
+                    on_error(e)
+                except Exception:
+                    pass
+            yield f"data: {json.dumps({'type': 'error', 'detail': str(e)}, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(
+        generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
 @app.post("/api/session/start")
 async def start_session(req: StartRequest):
     topic = req.topic.strip() if req.topic else "Uploaded Study Notes"
@@ -57,6 +86,16 @@ async def start_session(req: StartRequest):
     return {"topic": topic, "difficulty": req.difficulty, **result}
 
 
+@app.post("/api/session/start/stream")
+async def start_session_stream(req: StartRequest):
+    topic = req.topic.strip() if req.topic else "Uploaded Study Notes"
+    session = manager.create(topic=topic, difficulty=req.difficulty, doc_text=req.doc_text)
+    return _sse_response(
+        manager.stream_start(session.id),
+        on_error=lambda _: manager.delete(session.id),
+    )
+
+
 @app.post("/api/session/respond")
 async def respond(req: RespondRequest):
     session = manager.get(req.session_id)
@@ -68,6 +107,14 @@ async def respond(req: RespondRequest):
         return result
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/session/respond/stream")
+async def respond_stream(req: RespondRequest):
+    session = manager.get(req.session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+    return _sse_response(manager.stream_respond(req.session_id, req.answer))
 
 
 @app.post("/api/session/reset")
@@ -88,6 +135,14 @@ async def conclude_session(req: ConcludeRequest):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@app.post("/api/session/conclude/stream")
+async def conclude_session_stream(req: ConcludeRequest):
+    session = manager.get(req.session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+    return _sse_response(manager.stream_conclude(req.session_id))
+
+
 @app.get("/api/session/resume/{session_id}")
 async def resume_session(session_id: str):
     data = manager.resume(session_id)
@@ -103,6 +158,11 @@ async def ask_doubt(req: DoubtRequest):
         return result
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/chat/doubt/stream")
+async def ask_doubt_stream(req: DoubtRequest):
+    return _sse_response(manager.stream_doubt(req.session_id, req.question))
 
 
 @app.post("/api/upload")

@@ -112,6 +112,210 @@ async function apiPost(endpoint, body, timeoutMs = 25000) {
     }
 }
 
+async function apiStream(endpoint, body, onEvent, inactivityTimeoutMs = 45000) {
+    const controller = new AbortController();
+    let timer = null;
+    const resetTimer = () => {
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(() => controller.abort(), inactivityTimeoutMs);
+    };
+    resetTimer();
+
+    try {
+        const res = await fetch(endpoint, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+            signal: controller.signal
+        });
+
+        if (!res.ok) {
+            clearTimeout(timer);
+            const errData = await res.json().catch(() => ({}));
+            throw new Error(errData.detail || `HTTP ${res.status}`);
+        }
+
+        if (!res.body) {
+            clearTimeout(timer);
+            throw new Error("Streaming is not supported by this browser.");
+        }
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder("utf-8");
+        let buffer = "";
+
+        const processBlock = (block) => {
+            const dataLines = [];
+            for (const line of block.split("\n")) {
+                if (line.startsWith("data:")) {
+                    dataLines.push(line.slice(5).trimStart());
+                }
+            }
+            if (!dataLines.length) return;
+            const payload = JSON.parse(dataLines.join("\n"));
+            if (payload.type === "error") {
+                throw new Error(payload.detail || "Streaming error");
+            }
+            onEvent(payload);
+        };
+
+        while (true) {
+            const { value, done } = await reader.read();
+            resetTimer();
+            if (done) break;
+
+            buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+            let sepIdx;
+            while ((sepIdx = buffer.indexOf("\n\n")) !== -1) {
+                const block = buffer.slice(0, sepIdx);
+                buffer = buffer.slice(sepIdx + 2);
+                if (block.trim()) processBlock(block);
+            }
+        }
+
+        buffer += decoder.decode().replace(/\r\n/g, "\n");
+        if (buffer.trim()) {
+            processBlock(buffer);
+        }
+
+        clearTimeout(timer);
+    } catch (err) {
+        if (timer) clearTimeout(timer);
+        if (err.name === "AbortError") {
+            throw new Error("Stream timed out. Please check your internet connection.");
+        }
+        throw err;
+    }
+}
+
+async function streamTutorTurn(endpoint, body, { isInitialNotes = false, onSession = null } = {}) {
+    let textBubble = null;
+    let textContent = "";
+    const toolCards = new Map();
+    let finalData = null;
+
+    const cleanupStreamingClasses = () => {
+        if (textBubble) textBubble.classList.remove("streaming");
+        for (const entry of toolCards.values()) {
+            entry.el.classList.remove("streaming");
+            const pill = entry.el.querySelector(".streaming-pill");
+            if (pill) pill.remove();
+        }
+    };
+
+    const ensureToolCard = (index, name) => {
+        if (toolCards.has(index)) return toolCards.get(index);
+        const card = createStreamingActionCard(name);
+        if (!card) return null;
+        conversation.appendChild(card);
+        const entry = { el: card, name };
+        toolCards.set(index, entry);
+        return entry;
+    };
+
+    try {
+        await apiStream(endpoint, body, (ev) => {
+            if (ev.type === "session") {
+                if (onSession) onSession(ev);
+                return;
+            }
+
+            if (ev.type === "text_delta") {
+                removeTypingIndicator();
+                if (!textBubble) {
+                    textBubble = createElement("div", "agent-text-bubble streaming");
+                    const firstCard = toolCards.size ? toolCards.values().next().value.el : null;
+                    if (firstCard && firstCard.parentNode === conversation) {
+                        conversation.insertBefore(textBubble, firstCard);
+                    } else {
+                        conversation.appendChild(textBubble);
+                    }
+                }
+                textContent += ev.delta || "";
+                textBubble.innerHTML = `🤖 ${escapeAndFormat(textContent)}`;
+                scrollToBottomIfNear();
+                return;
+            }
+
+            if (ev.type === "tool_start") {
+                removeTypingIndicator();
+                ensureToolCard(ev.index ?? 0, ev.name);
+                scrollToBottomIfNear();
+                return;
+            }
+
+            if (ev.type === "tool_delta") {
+                removeTypingIndicator();
+                const entry = ensureToolCard(ev.index ?? 0, ev.name);
+                if (entry) {
+                    updateStreamingActionCard(entry.el, ev.name, ev.fields || {});
+                    scrollToBottomIfNear();
+                }
+                return;
+            }
+
+            if (ev.type === "done") {
+                removeTypingIndicator();
+                finalData = ev;
+
+                if (ev.agent_text && ev.agent_text.trim()) {
+                    if (!textBubble) {
+                        textBubble = createElement("div", "agent-text-bubble");
+                        const firstCard = toolCards.size ? toolCards.values().next().value.el : null;
+                        if (firstCard && firstCard.parentNode === conversation) {
+                            conversation.insertBefore(textBubble, firstCard);
+                        } else {
+                            conversation.appendChild(textBubble);
+                        }
+                    }
+                    textBubble.classList.remove("streaming");
+                    textBubble.innerHTML = `🤖 ${escapeAndFormat(ev.agent_text)}`;
+                } else if (textBubble) {
+                    textBubble.remove();
+                    textBubble = null;
+                }
+
+                const actions = ev.actions || [];
+                for (let i = 0; i < actions.length; i++) {
+                    const finalCard = renderActionCard(actions[i]);
+                    if (!finalCard) continue;
+                    if (toolCards.has(i)) {
+                        const existing = toolCards.get(i).el;
+                        existing.className = finalCard.className;
+                        existing.innerHTML = finalCard.innerHTML;
+                    } else {
+                        conversation.appendChild(finalCard);
+                    }
+                }
+                for (const [idx, entry] of toolCards.entries()) {
+                    if (idx >= actions.length) {
+                        entry.el.remove();
+                    }
+                }
+
+                if (isInitialNotes) {
+                    renderStartQuizButton();
+                }
+
+                if (quizStarted) {
+                    const hasQuestion = actions.some(a => a.type === "ask_question");
+                    answerInput.placeholder = hasQuestion
+                        ? "Type your answer here…"
+                        : "Ask a question, or say anything…";
+                }
+
+                updateStats(ev);
+                scrollToBottom();
+            }
+        });
+    } catch (err) {
+        cleanupStreamingClasses();
+        throw err;
+    }
+
+    return finalData;
+}
+
 async function startSession() {
     let topic = $("topic-input").value.trim();
     if (!topic && uploadedDocFilename) {
@@ -126,32 +330,42 @@ async function startSession() {
 
     showLoader(uploadedDocText ? "AI Tutor is analyzing your document and preparing notes…" : "AI Tutor is preparing your revision notes…");
 
+    let transitionedToSession = false;
+
     try {
-        const data = await apiPost("/api/session/start", {
+        await streamTutorTurn("/api/session/start/stream", {
             topic: topic || "Uploaded Document Study Notes",
             difficulty,
             doc_text: uploadedDocText || null,
+        }, {
+            isInitialNotes: true,
+            onSession: (meta) => {
+                sessionId = meta.session_id;
+                quizStarted = false;
+                try { localStorage.setItem("active_revision_session_id", meta.session_id); } catch (_) {}
+
+                topicDisplay.textContent = meta.topic || topic;
+                levelDisplay.textContent = meta.difficulty || difficulty;
+                switchMobileTab("revision");
+                startScreen.classList.remove("active");
+                sessionScreen.classList.add("active");
+                inputBar.classList.add("hidden");
+                hideLoader();
+                showTypingIndicator();
+                transitionedToSession = true;
+            }
         });
 
-        sessionId = data.session_id;
-        quizStarted = false;
-        try { localStorage.setItem("active_revision_session_id", data.session_id); } catch (_) {}
-
-        topicDisplay.textContent = data.topic || topic;
-        levelDisplay.textContent = data.difficulty;
-        switchMobileTab("revision");
-        startScreen.classList.remove("active");
-        sessionScreen.classList.add("active");
-
-        inputBar.classList.add("hidden");
-
-        renderAgentTurn(data, true);
-        updateStats(data);
         hideLoader();
         scrollToBottom();
     } catch (err) {
         hideLoader();
-        alert("Failed to start session: " + err.message);
+        removeTypingIndicator();
+        if (transitionedToSession) {
+            renderErrorBubble("Failed to generate notes: " + err.message);
+        } else {
+            alert("Failed to start session: " + err.message);
+        }
     }
 }
 
@@ -162,27 +376,26 @@ async function startQuiz() {
     inputBar.classList.remove("hidden");
     quizStarted = true;
     answerInput.placeholder = "Type your answer here…";
-    answerInput.disabled = false;
-    submitBtn.disabled = false;
+    answerInput.disabled = true;
+    submitBtn.disabled = true;
 
     showTypingIndicator();
     scrollToBottom();
 
     try {
-        const data = await apiPost("/api/session/respond", {
+        await streamTutorTurn("/api/session/respond/stream", {
             session_id: sessionId,
             answer: "I've read the revision notes. I'm ready — start asking me questions!",
         });
-
-        removeTypingIndicator();
-        renderAgentTurn(data, false);
-        updateStats(data);
-        answerInput.focus();
     } catch (err) {
         removeTypingIndicator();
         renderErrorBubble("Something went wrong: " + err.message);
+    } finally {
+        answerInput.disabled = false;
+        submitBtn.disabled = false;
+        answerInput.focus();
+        scrollToBottom();
     }
-    scrollToBottom();
 }
 
 async function submitAnswer() {
@@ -200,16 +413,12 @@ async function submitAnswer() {
     showTypingIndicator();
 
     try {
-        const data = await apiPost("/api/session/respond", {
+        const data = await streamTutorTurn("/api/session/respond/stream", {
             session_id: sessionId,
             answer,
         });
 
-        removeTypingIndicator();
-        renderAgentTurn(data, false);
-        updateStats(data);
-
-        if (data.is_concluded) {
+        if (data && data.is_concluded) {
             inputBar.classList.add("hidden");
             launchConfetti();
         }
@@ -239,13 +448,9 @@ async function endQuiz() {
     scrollToBottom();
 
     try {
-        const data = await apiPost("/api/session/conclude", {
+        await streamTutorTurn("/api/session/conclude/stream", {
             session_id: sessionId,
         });
-
-        removeTypingIndicator();
-        renderAgentTurn(data, false);
-        updateStats(data);
 
         inputBar.classList.add("hidden");
         launchConfetti();
@@ -279,30 +484,61 @@ async function submitDoubt() {
     doubtMessages.appendChild(typingEl);
     scrollDoubtToBottom();
 
-    try {
-        const res = await apiPost("/api/chat/doubt", {
-            session_id: sessionId,
-            question: question
-        });
+    let botBubble = null;
+    let answerEl = null;
+    let accumulated = "";
 
+    const ensureBotBubble = () => {
+        if (botBubble) return;
         const typing = $("doubt-typing");
         if (typing) typing.remove();
 
-        const botBubble = createElement("div", "doubt-bubble-bot");
+        botBubble = createElement("div", "doubt-bubble-bot streaming");
         botBubble.innerHTML = `
-            <div class="doubt-bubble-bot-label">🤖 AI Tutor</div>
-            <div>${escapeAndFormat(res.answer || "")}</div>
+            <div class="doubt-bubble-bot-label">🤖 AI Tutor <span class="streaming-pill">● Live</span></div>
+            <div class="doubt-answer-text"></div>
         `;
+        answerEl = botBubble.querySelector(".doubt-answer-text");
         doubtMessages.appendChild(botBubble);
+    };
+
+    try {
+        await apiStream("/api/chat/doubt/stream", {
+            session_id: sessionId,
+            question: question
+        }, (ev) => {
+            if (ev.type === "token") {
+                ensureBotBubble();
+                accumulated += ev.token || "";
+                answerEl.innerHTML = escapeAndFormat(accumulated);
+                scrollDoubtToBottomIfNear();
+            } else if (ev.type === "done") {
+                ensureBotBubble();
+                botBubble.classList.remove("streaming");
+                const pill = botBubble.querySelector(".streaming-pill");
+                if (pill) pill.remove();
+                answerEl.innerHTML = escapeAndFormat(ev.answer || accumulated);
+                scrollDoubtToBottom();
+            }
+        });
     } catch (err) {
         const typing = $("doubt-typing");
         if (typing) typing.remove();
 
-        const errBubble = createElement("div", "doubt-bubble-bot");
-        errBubble.style.borderColor = "#FCA5A5";
-        errBubble.style.background = "#FEF2F2";
-        errBubble.innerHTML = `<div class="doubt-bubble-bot-label" style="color:#DC2626;">⚠️ Error</div><div>${esc(err.message)}</div>`;
-        doubtMessages.appendChild(errBubble);
+        if (botBubble) {
+            botBubble.classList.remove("streaming");
+            const pill = botBubble.querySelector(".streaming-pill");
+            if (pill) pill.remove();
+            const errNote = createElement("div", "doubt-stream-error");
+            errNote.textContent = `⚠️ ${err.message}`;
+            botBubble.appendChild(errNote);
+        } else {
+            const errBubble = createElement("div", "doubt-bubble-bot");
+            errBubble.style.borderColor = "#FCA5A5";
+            errBubble.style.background = "#FEF2F2";
+            errBubble.innerHTML = `<div class="doubt-bubble-bot-label" style="color:#DC2626;">⚠️ Error</div><div>${esc(err.message)}</div>`;
+            doubtMessages.appendChild(errBubble);
+        }
     } finally {
         doubtInput.disabled = false;
         doubtSubmitBtn.disabled = false;
@@ -315,6 +551,13 @@ function scrollDoubtToBottom() {
     requestAnimationFrame(() => {
         doubtMessages.scrollTop = doubtMessages.scrollHeight;
     });
+}
+
+function scrollDoubtToBottomIfNear() {
+    const dist = doubtMessages.scrollHeight - doubtMessages.scrollTop - doubtMessages.clientHeight;
+    if (dist < 180) {
+        scrollDoubtToBottom();
+    }
 }
 
 // ============================================================
@@ -551,90 +794,99 @@ function renderStartQuizButton() {
     conversation.appendChild(wrapper);
 }
 
-function renderActionCard(action) {
-    const { type, args } = action;
+function buildActionCardSpec(type, args = {}, isStreaming = false) {
+    const livePill = isStreaming ? ' <span class="streaming-pill">● Live</span>' : "";
 
     switch (type) {
-        case "give_revision_notes": return renderNotesCard(args);
-        case "ask_question":       return renderQuestionCard(args);
-        case "explain_concept":    return renderExplanationCard(args);
-        case "test_code_execution":return renderCodeCard(args);
-        case "conclude_session":   return renderConcludeCard(args);
-        default: return null;
+        case "give_revision_notes": {
+            let html = `
+                <span class="action-badge">📝 Revision Notes${livePill}</span>
+                <div class="card-title">📖 ${esc(args.topic_title || (isStreaming ? "Preparing Revision Notes…" : "Revision Notes"))}</div>
+                <div class="notes-content">${args.notes ? escapeAndFormat(args.notes) : (isStreaming ? '<span class="streaming-placeholder">Writing revision notes…</span>' : "")}</div>
+            `;
+            if (args.key_points) {
+                html += `
+                    <div class="key-points-box">
+                        <strong>🔑 Key Points</strong>
+                        ${escapeAndFormat(args.key_points)}
+                    </div>
+                `;
+            }
+            return { className: "action-card card-notes", html };
+        }
+        case "ask_question": {
+            let html = `
+                <span class="action-badge">❓ Question (${esc(args.difficulty || "Medium")})${livePill}</span>
+                <div class="card-title">${args.question ? esc(args.question) : (isStreaming ? '<span class="streaming-placeholder">Formulating question…</span>' : "")}</div>
+            `;
+            if (args.hint) {
+                html += `<div class="question-hint">💡 Hint: ${esc(args.hint)}</div>`;
+            }
+            return { className: "action-card card-question", html };
+        }
+        case "explain_concept": {
+            let html = `
+                <span class="action-badge">💡 Concept Explanation${livePill}</span>
+                <div class="card-title">${esc(args.concept_title || (isStreaming ? "Preparing Explanation…" : "Explanation"))}</div>
+                <div class="explanation-text">${args.explanation ? escapeAndFormat(args.explanation) : (isStreaming ? '<span class="streaming-placeholder">Explaining concept…</span>' : "")}</div>
+            `;
+            if (args.code_example) {
+                html += `<div class="code-block">${esc(args.code_example)}</div>`;
+            }
+            return { className: "action-card card-explanation", html };
+        }
+        case "test_code_execution":
+            return {
+                className: "action-card card-code",
+                html: `
+                    <span class="action-badge">💻 Code Verification${livePill}</span>
+                    <div class="code-block">${esc(args.code || "")}</div>
+                `
+            };
+        case "conclude_session": {
+            const mastery = args.mastery_percentage !== undefined && args.mastery_percentage !== null
+                ? `${args.mastery_percentage}%`
+                : (isStreaming ? "…" : "0%");
+            let html = `
+                <span class="action-badge">🏆 Session Complete${livePill}</span>
+                <div class="mastery-score">🎉 ${mastery}</div>
+                <div class="conclude-summary">${args.summary ? escapeAndFormat(args.summary) : (isStreaming ? '<span class="streaming-placeholder">Evaluating overall mastery…</span>' : "Great job!")}</div>
+            `;
+            if (args.weak_topics && args.weak_topics.length) {
+                html += `
+                    <div class="weak-topics">
+                        📌 <strong>Review next time:</strong> ${args.weak_topics.map(esc).join(", ")}
+                    </div>
+                `;
+            }
+            return { className: "action-card card-conclude", html };
+        }
+        default:
+            return null;
     }
 }
 
-function renderNotesCard(args) {
-    const card = createElement("div", "action-card card-notes");
-    let html = `
-        <span class="action-badge">📝 Revision Notes</span>
-        <div class="card-title">📖 ${esc(args.topic_title || "Revision Notes")}</div>
-        <div class="notes-content">${escapeAndFormat(args.notes || "")}</div>
-    `;
-    if (args.key_points) {
-        html += `
-            <div class="key-points-box">
-                <strong>🔑 Key Points</strong>
-                ${escapeAndFormat(args.key_points)}
-            </div>
-        `;
-    }
-    card.innerHTML = html;
+function renderActionCard(action) {
+    const spec = buildActionCardSpec(action.type, action.args || {}, false);
+    if (!spec) return null;
+    const card = createElement("div", spec.className);
+    card.innerHTML = spec.html;
     return card;
 }
 
-function renderQuestionCard(args) {
-    const card = createElement("div", "action-card card-question");
-    let html = `
-        <span class="action-badge">❓ Question (${esc(args.difficulty || "Medium")})</span>
-        <div class="card-title">${esc(args.question || "")}</div>
-    `;
-    if (args.hint) {
-        html += `<div class="question-hint">💡 Hint: ${esc(args.hint)}</div>`;
-    }
-    card.innerHTML = html;
+function createStreamingActionCard(type) {
+    const spec = buildActionCardSpec(type, {}, true);
+    if (!spec) return null;
+    const card = createElement("div", `${spec.className} streaming`);
+    card.innerHTML = spec.html;
     return card;
 }
 
-function renderExplanationCard(args) {
-    const card = createElement("div", "action-card card-explanation");
-    let html = `
-        <span class="action-badge">💡 Concept Explanation</span>
-        <div class="card-title">${esc(args.concept_title || "Explanation")}</div>
-        <div class="explanation-text">${escapeAndFormat(args.explanation || "")}</div>
-    `;
-    if (args.code_example) {
-        html += `<div class="code-block">${esc(args.code_example)}</div>`;
-    }
-    card.innerHTML = html;
-    return card;
-}
-
-function renderCodeCard(args) {
-    const card = createElement("div", "action-card card-code");
-    card.innerHTML = `
-        <span class="action-badge">💻 Code Verification</span>
-        <div class="code-block">${esc(args.code || "")}</div>
-    `;
-    return card;
-}
-
-function renderConcludeCard(args) {
-    const card = createElement("div", "action-card card-conclude");
-    let html = `
-        <span class="action-badge">🏆 Session Complete</span>
-        <div class="mastery-score">🎉 ${args.mastery_percentage || 0}%</div>
-        <div class="conclude-summary">${escapeAndFormat(args.summary || "Great job!")}</div>
-    `;
-    if (args.weak_topics && args.weak_topics.length) {
-        html += `
-            <div class="weak-topics">
-                📌 <strong>Review next time:</strong> ${args.weak_topics.map(esc).join(", ")}
-            </div>
-        `;
-    }
-    card.innerHTML = html;
-    return card;
+function updateStreamingActionCard(cardEl, type, fields) {
+    const spec = buildActionCardSpec(type, fields || {}, true);
+    if (!spec || !cardEl) return;
+    cardEl.className = `${spec.className} streaming`;
+    cardEl.innerHTML = spec.html;
 }
 
 function renderStudentAnswer(text) {
@@ -655,6 +907,7 @@ function renderErrorBubble(message) {
 }
 
 function showTypingIndicator() {
+    if ($("typing-dots")) return;
     const el = createElement("div", "typing-indicator");
     el.id = "typing-dots";
     el.innerHTML = `<div class="dot"></div><div class="dot"></div><div class="dot"></div>`;
@@ -683,6 +936,13 @@ function scrollToBottom() {
     requestAnimationFrame(() => {
         conversation.scrollTop = conversation.scrollHeight;
     });
+}
+
+function scrollToBottomIfNear() {
+    const dist = conversation.scrollHeight - conversation.scrollTop - conversation.clientHeight;
+    if (dist < 180) {
+        scrollToBottom();
+    }
 }
 
 function launchConfetti() {
